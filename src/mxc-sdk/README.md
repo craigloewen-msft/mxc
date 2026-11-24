@@ -151,6 +151,7 @@ operation options and return no execution output.
 | Persistent container identity | `v1::ContainerId` |
 | Persistent container provision input | `v1::ProvisionRequest` |
 | Backend authoring configuration | `v1::configs::ProcessContainerConfig`, `LxcConfig`, `SeatbeltConfig`, `WslcConfig` |
+| Named WSLc containers (`WslcConfig::name`; Windows, `wslc` feature) | `v1::wslc::NamedContainer`, `list_named_containers`, `remove_named_container` |
 | Existing-container workload | `v1::ExecutionRequest` |
 | Live process with standard pipes | `v1::MxcProcess` |
 | Live process with a terminal | `v1::MxcPtyProcess` |

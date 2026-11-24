@@ -36,6 +36,7 @@ use crate::wslc_common::container_steps::{self, sdk_error, SESSION_BOOT_TIMEOUT_
 use crate::wslc_common::egress_gateway;
 use crate::wslc_common::error::{sdk_api_failure, WslcError, WslcStepError};
 use crate::wslc_common::image;
+use crate::wslc_common::named_container::{self, NamedRecord, NamedSpec};
 use crate::wslc_common::policy;
 use crate::wslc_common::policy_mapping;
 use crate::wslc_common::process_env;
@@ -526,7 +527,8 @@ impl ScriptRunner for WSLContainerRunner {
         // rejections reach SDK callers as `policy_validation` like the checks above.
         validate_network_policy_support(request, policy::create_and_run_network_policy_support())
             .map_err(|resp| WslcError::Rejected(resp.error_message).into_response())?;
-        self.network_mode(request).map_err(as_wslc_rejection)?;
+        let network_mode = self.network_mode(request).map_err(as_wslc_rejection)?;
+        reject_named_proxied(request, &network_mode)?;
         policy::reject_proxy_credentials_in_argv(request).map_err(as_wslc_rejection)?;
         Ok(())
     }
@@ -565,21 +567,19 @@ fn reject_embedded_nul_container_id(container_id: &str) -> Result<(), ScriptResp
 /// Refuses the `lifecycle` settings the one-shot surface cannot honour.
 ///
 /// Value-based, not presence-based: the default `destroyOnExit: true` is
-/// honoured. `false` cannot be, because [`StartedContainer`] owns the
-/// [`WslcSessionGuard`] whose `Drop` ends the session-scoped container either
-/// way. The state-aware surface needs no counterpart — the parser rejects the
-/// whole `lifecycle` section there.
+/// honoured, and so is `false` when `containerId` names a persistent container
+/// (see [`named_container`]), which is reused or created and then kept. The
+/// state-aware surface needs no counterpart — the parser rejects the whole
+/// `lifecycle` section there.
 fn reject_unsupported_lifecycle(request: &ExecutionRequest) -> Result<(), ScriptResponse> {
     if !request.lifecycle.destroy_on_exit {
-        return Err(WslcError::Rejected(
-            "WSLc: lifecycle.destroyOnExit=false is not supported by the one-shot WSLc surface. \
-             The container is scoped to a session this process owns, and terminating that \
-             session at the end of the run removes the container regardless of the AutoRemove \
-             flag. Omit the field (or set it to true), or use the state-aware lifecycle, whose \
-             daemon holds the session open across phases."
-                .to_string(),
-        )
-        .into_response());
+        if let Err(e) = named_container::validate_name(&request.container_id) {
+            return Err(WslcError::Rejected(format!(
+                "WSLc: lifecycle.destroyOnExit=false keeps a named container, so containerId \
+                 must be that name: {e}"
+            ))
+            .into_response());
+        }
     }
     if request.lifecycle.preserve_policy {
         return Err(WslcError::Rejected(
@@ -596,6 +596,55 @@ fn reject_unsupported_lifecycle(request: &ExecutionRequest) -> Result<(), Script
 
 const GENERATED_SESSION_NAME_PREFIX: &str = "mxc-wslc-";
 
+/// How long a named container gets to stop gracefully after a run.
+const NAMED_STOP_TIMEOUT_SECS: u32 = 10;
+
+/// The name of the persistent container `request` runs in, if it asks for one:
+/// `destroyOnExit: false` with the name as `containerId`.
+fn named_container_name(request: &ExecutionRequest) -> Option<&str> {
+    (!request.lifecycle.destroy_on_exit).then_some(request.container_id.as_str())
+}
+
+/// A named container outlives the session, but the built-in egress proxy is a
+/// set of containers and networks scoped to one run.
+fn reject_named_proxied(
+    request: &ExecutionRequest,
+    network_mode: &policy::NetworkMode,
+) -> Result<(), ScriptResponse> {
+    if named_container_name(request).is_some()
+        && matches!(network_mode, policy::NetworkMode::Proxied(_))
+    {
+        return Err(WslcError::Rejected(
+            "WSLc: a named container (lifecycle.destroyOnExit=false) cannot use the built-in \
+             egress proxy, which is scoped to one run. The proxy is used for rule-based egress, \
+             for egress allowed without ingress, and for port mappings under isolated \
+             networking. Deny all egress, or use bridged networking (egress and ingress \
+             default allow, ingress hostLoopback allow)."
+                .to_string(),
+        )
+        .into_response());
+    }
+    Ok(())
+}
+
+/// `network` as recorded for a named container.
+fn named_network(network_mode: &policy::NetworkMode) -> &'static str {
+    match network_mode {
+        policy::NetworkMode::None => "none",
+        policy::NetworkMode::Bridged => "bridged",
+        policy::NetworkMode::Proxied(_) => "proxied",
+    }
+}
+
+/// A named container found in, or about to be created in, the session.
+struct NamedOpen {
+    name_cstr: CString,
+    /// The container, when it already exists and matches the request.
+    existing: Option<WslcContainerGuard>,
+    /// Its record: the stored one when reused, a fresh one when creating.
+    record: NamedRecord,
+}
+
 /// Name the WSLc session a run gets, minting one when `containerId` is absent:
 /// WSLc refuses an empty name with `WSLC_E_INVALID_SESSION_NAME` (0x80040608).
 fn resolve_session_name(container_id: &str) -> String {
@@ -610,8 +659,16 @@ fn resolve_session_name(container_id: &str) -> String {
 }
 
 impl WSLContainerRunner {
-    fn storage_path(&self) -> String {
-        self.config.storage_path.clone().unwrap_or_else(|| {
+    /// The store `request` runs in when it names one: the configured
+    /// `storagePath`, or a named container's own store.
+    fn store_override(&self, request: &ExecutionRequest) -> Option<String> {
+        self.config.storage_path.clone().or_else(|| {
+            named_container_name(request).and_then(|name| named_container::default_store(name).ok())
+        })
+    }
+
+    fn storage_path(&self, request: &ExecutionRequest) -> String {
+        self.store_override(request).unwrap_or_else(|| {
             std::env::temp_dir()
                 .join("mxc-wslc-sessions")
                 .to_string_lossy()
@@ -636,7 +693,7 @@ impl WSLContainerRunner {
         // Backstop for a direct `execute` that skipped `validate_runner`.
         reject_embedded_nul_container_id(&request.container_id)?;
         let session_name: Vec<u16> = to_wide(session_name_str);
-        let storage_path_wide: Vec<u16> = to_wide(&self.storage_path());
+        let storage_path_wide: Vec<u16> = to_wide(&self.storage_path(request));
 
         let mut settings = std::mem::zeroed::<WslcSessionSettings>();
         let hr = sdk.WslcInitSessionSettings(
@@ -698,7 +755,13 @@ impl WSLContainerRunner {
         let mut err_msg = CoTaskMemPWSTR::null();
         let hr = sdk.WslcCreateSession(&mut settings, &mut session, err_msg.as_mut_ptr());
         if hr != S_OK {
-            let msg = err_msg.to_string_lossy();
+            let mut msg = err_msg.to_string_lossy();
+            if let Some(name) = named_container_name(request) {
+                msg = format!(
+                    "{msg} (a named container runs one workload at a time; is '{name}' \
+                     already in use?)"
+                );
+            }
             return Err(sdk_error("WslcCreateSession failed", hr, &msg));
         }
         let _ = writeln!(logger, "[WSLC] Session created: {session_name_str}");
@@ -708,6 +771,91 @@ impl WSLContainerRunner {
             sdk.terminate_session_fn(),
             sdk.release_session_fn(),
         ))
+    }
+
+    /// Look up the named container `name` in the session: reuse it when its
+    /// record matches this request, or prepare to create it.
+    ///
+    /// # Safety
+    /// `sdk` must hold valid function pointers and `session` a live handle.
+    unsafe fn open_named(
+        &self,
+        sdk: &'static WslcSdk,
+        session: &WslcSessionGuard,
+        request: &ExecutionRequest,
+        name: &str,
+        network_mode: &policy::NetworkMode,
+        logger: &mut Logger,
+    ) -> Result<NamedOpen, ScriptResponse> {
+        let mounts = policy_mapping::build_volume_mounts(
+            &request.policy.readwrite_paths,
+            &request.policy.readonly_paths,
+        )
+        .map_err(|e| WslcError::Rejected(e).into_response())?;
+        let ports: Vec<(u16, u16)> = self
+            .config
+            .port_mappings
+            .iter()
+            .map(|p| (p.windows_port, p.container_port))
+            .collect();
+        let spec = NamedSpec::new(
+            &self.config.image,
+            &self.storage_path(request),
+            named_network(network_mode),
+            self.config.gpu,
+            &ports,
+            &mounts,
+        );
+        let name_cstr = CString::new(name).map_err(|_| {
+            WslcError::Rejected(format!("WSLc: container name {name:?} contains NUL"))
+                .into_response()
+        })?;
+        let record =
+            named_container::read_record(name).map_err(|e| WslcError::Host(e).into_response())?;
+        let existing = egress_gateway::open_container(sdk, session.as_raw(), &name_cstr)
+            .map_err(|e| WslcError::Runtime(e).into_response())?;
+
+        match (existing, record) {
+            (Some(container), Some(record)) => {
+                let differences = spec.differences_from(&record.spec);
+                if !differences.is_empty() {
+                    return Err(WslcError::Rejected(format!(
+                        "WSLc: named container '{name}' was created with different settings:\n  \
+                         {}\nRemove it (`wxc-exec --remove-wslc-container {name}` or \
+                         mxc_sdk::v1::wslc::remove_named_container) or pick another name.",
+                        differences.join("\n  ")
+                    ))
+                    .into_response());
+                }
+                let _ = writeln!(logger, "[WSLC] Reusing named container '{name}'");
+                Ok(NamedOpen {
+                    name_cstr,
+                    existing: Some(container),
+                    record,
+                })
+            }
+            (Some(_), None) => Err(WslcError::Rejected(format!(
+                "WSLc: a container named '{name}' exists in {} but MXC has no record of creating \
+                 it, so it will not be reused. Delete it with `wslc` or pick another name.",
+                spec.storage_path
+            ))
+            .into_response()),
+            (None, stale) => {
+                if stale.is_some() {
+                    let _ = writeln!(
+                        logger,
+                        "[WSLC] Named container '{name}' is recorded but no longer exists; \
+                         creating it again"
+                    );
+                }
+                let _ = writeln!(logger, "[WSLC] Creating named container '{name}'");
+                Ok(NamedOpen {
+                    name_cstr,
+                    existing: None,
+                    record: NamedRecord::new(name, spec),
+                })
+            }
+        }
     }
 
     /// Wait for process exit with timeout enforcement.
@@ -993,11 +1141,21 @@ impl WSLContainerRunner {
 
         // -- Init: COM + SDK + preflight --
         let network_mode = self.network_mode(request).map_err(as_wslc_rejection)?;
+        reject_named_proxied(request, &network_mode)?;
         let sdk = sdk_init::init_and_load_sdk(logger)?;
 
         // -- Session (configure + create in one step to keep string data alive) --
         let session_name = resolve_session_name(&request.container_id);
         let session_guard = self.create_session(sdk, request, &session_name, logger)?;
+
+        // -- Named container: reuse it, or create it below and keep it --
+        let mut named = match named_container_name(request) {
+            Some(name) => {
+                Some(self.open_named(sdk, &session_guard, request, name, &network_mode, logger)?)
+            }
+            None => None,
+        };
+        let reusing = named.as_ref().is_some_and(|n| n.existing.is_some());
 
         // -- Image resolution --
         // An isolated sandbox gets no registry fetch on its behalf; the pull
@@ -1007,16 +1165,22 @@ impl WSLContainerRunner {
         } else {
             image::RegistryAccess::Allowed
         };
-        let resolved = image::resolve_image(
-            sdk,
-            session_guard.as_raw(),
-            &self.config.image,
-            self.config.image_tar_path.as_deref(),
-            &image::StoreHint::CreateAndRun(self.config.storage_path.clone()),
-            registry,
-            "[WSLC]",
-            logger,
-        );
+        // A reused container already has its image.
+        let resolved = if reusing {
+            Ok(())
+        } else {
+            image::resolve_image(
+                sdk,
+                session_guard.as_raw(),
+                &self.config.image,
+                self.config.image_tar_path.as_deref(),
+                &image::StoreHint::CreateAndRun(self.store_override(request)),
+                registry,
+                "[WSLC]",
+                logger,
+            )
+            .map(|_| ())
+        };
         if let Err(e) = resolved {
             // An abandoned pull is still using this session, so releasing it
             // here would free memory the SDK holds.
@@ -1031,7 +1195,7 @@ impl WSLContainerRunner {
                 for warning in &egress.warnings {
                     logger.warning_line(&format!("WARNING: WSLc: {warning}"));
                 }
-                let storage_path = self.storage_path();
+                let storage_path = self.storage_path(request);
                 egress_gateway::sweep_leftovers(
                     sdk,
                     session_guard.as_raw(),
@@ -1320,8 +1484,34 @@ impl WSLContainerRunner {
             return Err(sdk_error("WslcSetContainerSettingsFlags failed", hr, ""));
         }
 
-        let hr =
-            sdk.WslcSetContainerSettingsInitProcess(&mut container_settings, &mut process_settings);
+        // A named container's init only keeps it alive; each run's workload is
+        // a process started in it. Read by WslcCreateContainer below.
+        let mut keepalive = None;
+        let init_settings: &mut WslcProcessSettings = match &named {
+            Some(named) => {
+                let hr = sdk.WslcSetContainerSettingsName(
+                    &mut container_settings,
+                    named.name_cstr.as_ptr(),
+                );
+                if hr != S_OK {
+                    return Err(sdk_error("WslcSetContainerSettingsName failed", hr, ""));
+                }
+                keepalive
+                    .insert(
+                        container_steps::ProcessSettings::build_detached(
+                            sdk,
+                            named_container::KEEPALIVE_SCRIPT,
+                            &[],
+                            process_env::EnvScope::Merge,
+                            "",
+                        )
+                        .map_err(|e| e.into_response())?,
+                    )
+                    .raw_mut()
+            }
+            None => &mut process_settings,
+        };
+        let hr = sdk.WslcSetContainerSettingsInitProcess(&mut container_settings, init_settings);
         if hr != S_OK {
             return Err(sdk_error(
                 "WslcSetContainerSettingsInitProcess failed",
@@ -1330,33 +1520,74 @@ impl WSLContainerRunner {
             ));
         }
 
-        // -- Create & start container --
-        let mut container: WslcContainer = ptr::null_mut();
-        let mut err_msg = CoTaskMemPWSTR::null();
-        let hr = sdk.WslcCreateContainer(
-            session_guard.as_raw(),
-            &container_settings,
-            &mut container,
-            err_msg.as_mut_ptr(),
-        );
-        if hr != S_OK {
-            let msg = err_msg.to_string_lossy();
-            return Err(sdk_error("WslcCreateContainer failed", hr, &msg));
-        }
-        let container_guard = WslcContainerGuard::from_raw(container, sdk.release_container_fn());
-        let _ = writeln!(logger, "[WSLC] Container created");
+        // -- Create (or reuse) & start container --
+        let existing = named.as_mut().and_then(|n| n.existing.take());
+        let container_guard = match existing {
+            Some(container) => container,
+            None => {
+                // Recorded before it exists, so a container this creates is
+                // never left without a record.
+                if let Some(named) = &named {
+                    named_container::write_record(&named.record)
+                        .map_err(|e| WslcError::Host(e).into_response())?;
+                }
+                let mut container: WslcContainer = ptr::null_mut();
+                let mut err_msg = CoTaskMemPWSTR::null();
+                let hr = sdk.WslcCreateContainer(
+                    session_guard.as_raw(),
+                    &container_settings,
+                    &mut container,
+                    err_msg.as_mut_ptr(),
+                );
+                if hr != S_OK {
+                    let msg = err_msg.to_string_lossy();
+                    return Err(sdk_error("WslcCreateContainer failed", hr, &msg));
+                }
+                let _ = writeln!(logger, "[WSLC] Container created");
+                WslcContainerGuard::from_raw(container, sdk.release_container_fn())
+            }
+        };
 
-        err_msg = CoTaskMemPWSTR::null();
-        let hr = sdk.WslcStartContainer(
-            container_guard.as_raw(),
-            WslcContainerStartFlags::WSLC_CONTAINER_START_FLAG_ATTACH,
-            err_msg.as_mut_ptr(),
-        );
-        if hr != S_OK {
-            let msg = err_msg.to_string_lossy();
-            return Err(sdk_error("WslcStartContainer failed", hr, &msg));
+        let start_flags = if named.is_some() {
+            WslcContainerStartFlags::WSLC_CONTAINER_START_FLAG_NONE
+        } else {
+            WslcContainerStartFlags::WSLC_CONTAINER_START_FLAG_ATTACH
+        };
+        if !(reusing && Self::is_running(sdk, &container_guard)) {
+            let mut err_msg = CoTaskMemPWSTR::null();
+            let hr =
+                sdk.WslcStartContainer(container_guard.as_raw(), start_flags, err_msg.as_mut_ptr());
+            if hr != S_OK {
+                let msg = err_msg.to_string_lossy();
+                return Err(sdk_error("WslcStartContainer failed", hr, &msg));
+            }
+            let _ = writeln!(logger, "[WSLC] Container started");
         }
-        let _ = writeln!(logger, "[WSLC] Container started");
+        drop(keepalive);
+
+        // A named container's workload runs as a process in it. Until that
+        // process exists no callback can arrive, so a failure only needs the
+        // container stopped.
+        let named_process = match &named {
+            Some(_) => {
+                match Self::container_id(sdk, &container_guard).and_then(|id| {
+                    Self::create_workload_process(sdk, &container_guard, &mut process_settings)
+                        .map(|process| (id, process))
+                }) {
+                    Ok(started) => Some(started),
+                    Err(e) => {
+                        let _ = stop_container(
+                            sdk,
+                            container_guard.as_raw(),
+                            WslcSignal::WSLC_SIGNAL_SIGTERM,
+                            NAMED_STOP_TIMEOUT_SECS,
+                        );
+                        return Err(e);
+                    }
+                }
+            }
+            None => None,
+        };
 
         // From here the container is live and the SDK is delivering callbacks
         // into `io_ctx`. A bare `return Err(..)` would drop the locals in
@@ -1364,8 +1595,11 @@ impl WSLContainerRunner {
         // `io_ctx_guard`) *before* the session is terminated and the DLL
         // unloaded — so a late callback could dereference freed memory. Every
         // failure past this point therefore quiesces the container first.
-        let post_start = Self::container_id(sdk, &container_guard)
-            .and_then(|id| Ok((id, Self::attach_init_process(sdk, &container_guard)?)));
+        let post_start = match named_process {
+            Some(started) => Ok(started),
+            None => Self::container_id(sdk, &container_guard)
+                .and_then(|id| Ok((id, Self::attach_init_process(sdk, &container_guard)?))),
+        };
         let (container_id, process_guard) = match post_start {
             Ok(started) => started,
             Err(e) => {
@@ -1420,6 +1654,7 @@ impl WSLContainerRunner {
             pumps: Mutex::new(io_wiring.pumps),
             settled: AtomicBool::new(false),
             destroy_on_exit: request.lifecycle.destroy_on_exit,
+            named: named.map(|n| n.record),
             timeout_ms: wait_timeout_ms(request),
             #[cfg(all(feature = "test-support", debug_assertions))]
             test_script_code: request.script_code.clone().into_boxed_str(),
@@ -1483,6 +1718,44 @@ impl WSLContainerRunner {
             process,
             sdk.release_process_fn(),
         ))
+    }
+
+    /// Start the workload as a process in a running named container.
+    ///
+    /// # Safety
+    /// `sdk` must hold valid function pointers, `container` a live handle, and
+    /// `settings` must stay unmoved, with its buffers alive, for the call.
+    unsafe fn create_workload_process(
+        sdk: &'static WslcSdk,
+        container: &WslcContainerGuard,
+        settings: &mut WslcProcessSettings,
+    ) -> Result<WslcProcessGuard, ScriptResponse> {
+        let mut process: WslcProcess = ptr::null_mut();
+        let mut err_msg = CoTaskMemPWSTR::null();
+        let hr = sdk.WslcCreateContainerProcess(
+            container.as_raw(),
+            settings,
+            &mut process,
+            err_msg.as_mut_ptr(),
+        );
+        if hr != S_OK {
+            let msg = err_msg.to_string_lossy();
+            return Err(sdk_error("WslcCreateContainerProcess failed", hr, &msg));
+        }
+        Ok(WslcProcessGuard::from_raw(
+            process,
+            sdk.release_process_fn(),
+        ))
+    }
+
+    /// Whether `container` is running; `false` when the state is unknown.
+    ///
+    /// # Safety
+    /// `sdk` must hold valid function pointers and `container` a live handle.
+    unsafe fn is_running(sdk: &'static WslcSdk, container: &WslcContainerGuard) -> bool {
+        let mut state = WslcContainerState(0);
+        sdk.WslcGetContainerState(container.as_raw(), &mut state) == S_OK
+            && state == WslcContainerState::WSLC_CONTAINER_STATE_RUNNING
     }
 
     /// Stop a started container and block until the SDK's exit callback has
@@ -1991,6 +2264,9 @@ pub(crate) struct StartedContainer {
     settled: AtomicBool,
     /// Whether the container is stopped and deleted after the process exits.
     pub(crate) destroy_on_exit: bool,
+    /// A named container's record: it is stopped, not deleted, after the
+    /// process exits, and its record notes the use.
+    named: Option<NamedRecord>,
     /// Wait deadline in milliseconds; `u32::MAX` waits forever.
     pub(crate) timeout_ms: u32,
     #[cfg(all(feature = "test-support", debug_assertions))]
@@ -2197,8 +2473,8 @@ impl StartedContainer {
     /// [`wait_for_exit`](Self::wait_for_exit) followed by
     /// [`destroy`](Self::destroy).
     pub(crate) fn quiesce(&self, logger: &mut Logger) {
-        // Force-stop: this only runs when the run is already being abandoned,
-        // so there is no `destroyOnExit: false` container left to keep alive.
+        // Force-stop: this only runs when the run is already being abandoned.
+        // A named container is only stopped; `destroy` keeps it.
         // `0` means "don't wait for a graceful stop".
         let _ = self.stop(WslcSignal::WSLC_SIGNAL_SIGKILL, 0);
 
@@ -2298,6 +2574,24 @@ impl StartedContainer {
                     drop(err_msg);
                 }
             }
+        } else if let Some(record) = &self.named {
+            // Stopped so the next run starts it fresh; its writable layer stays.
+            // Best-effort: ending the session stops it anyway.
+            // SAFETY: as above — live handle, live SDK.
+            let running =
+                unsafe { WSLContainerRunner::is_running(self.sdk, &self.container_guard) };
+            if running {
+                if let Err(e) = self.stop(WslcSignal::WSLC_SIGNAL_SIGTERM, NAMED_STOP_TIMEOUT_SECS)
+                {
+                    let _ = writeln!(logger, "[WSLC] Warning: {e}");
+                }
+            }
+            let mut record = record.clone();
+            record.touch();
+            if let Err(e) = named_container::write_record(&record) {
+                let _ = writeln!(logger, "[WSLC] Warning: {e}");
+            }
+            let _ = writeln!(logger, "[WSLC] Kept named container '{}'", record.name);
         }
         if let Some(gateway) = &self.gateway {
             if let Err(e) = gateway.teardown(logger) {
@@ -2808,6 +3102,63 @@ mod tests {
     }
 
     #[test]
+    fn named_containers_refuse_the_per_run_egress_proxy() {
+        let config = WslcConfig {
+            port_mappings: vec![crate::mxc_common::models::PortMapping {
+                windows_port: 8080,
+                container_port: 80,
+                protocol: "tcp".to_string(),
+            }],
+            ..Default::default()
+        };
+        let request = ExecutionRequest {
+            containment: crate::mxc_common::models::ContainmentBackend::Wslc,
+            container_id: "dev-box".to_string(),
+            lifecycle: crate::mxc_common::models::LifecycleConfig {
+                destroy_on_exit: false,
+                preserve_policy: false,
+            },
+            ..Default::default()
+        };
+
+        let err = WSLContainerRunner::new(&config)
+            .validate_runner(&request)
+            .unwrap_err();
+        assert!(
+            err.error_message.contains("egress proxy"),
+            "{}",
+            err.error_message
+        );
+    }
+
+    #[test]
+    fn named_containers_default_to_their_own_store() {
+        let named = ExecutionRequest {
+            container_id: "dev-box".to_string(),
+            lifecycle: crate::mxc_common::models::LifecycleConfig {
+                destroy_on_exit: false,
+                preserve_policy: false,
+            },
+            ..Default::default()
+        };
+        let runner = WSLContainerRunner::new(&WslcConfig::default());
+        assert_eq!(
+            runner.store_override(&named),
+            Some(named_container::default_store("dev-box").unwrap())
+        );
+        assert_eq!(runner.store_override(&ExecutionRequest::default()), None);
+
+        let configured = WSLContainerRunner::new(&WslcConfig {
+            storage_path: Some(r"D:\stores\mine".to_string()),
+            ..Default::default()
+        });
+        assert_eq!(
+            configured.store_override(&named).as_deref(),
+            Some(r"D:\stores\mine")
+        );
+    }
+
+    #[test]
     fn one_shot_proxies_port_mappings_under_isolated_networking() {
         let config = WslcConfig {
             port_mappings: vec![crate::mxc_common::models::PortMapping {
@@ -2861,28 +3212,32 @@ mod tests {
             .is_ok());
     }
 
-    /// `destroyOnExit: true` matches what one-shot does; `false` and
-    /// `preservePolicy: true` do not. The accepted value is the near-miss a
-    /// blanket `lifecycle` rejection would swallow.
+    /// `destroyOnExit: true` matches what one-shot does, and `false` keeps the
+    /// container named by `containerId`. `false` without a valid name, and
+    /// `preservePolicy: true`, are refused.
     #[test]
     fn validate_runner_rejects_the_lifecycle_settings_one_shot_cannot_honour() {
         let runner = WSLContainerRunner::new(&WslcConfig::default());
 
-        let accepted = ExecutionRequest {
-            containment: crate::mxc_common::models::ContainmentBackend::Wslc,
-            lifecycle: crate::mxc_common::models::LifecycleConfig {
-                destroy_on_exit: true,
-                preserve_policy: false,
-            },
-            ..Default::default()
-        };
-        assert!(
-            runner.validate_runner(&accepted).is_ok(),
-            "destroyOnExit=true is what one-shot does and must stay accepted"
-        );
+        for (container_id, destroy_on_exit) in [("", true), ("dev-box", false)] {
+            let accepted = ExecutionRequest {
+                containment: crate::mxc_common::models::ContainmentBackend::Wslc,
+                container_id: container_id.to_string(),
+                lifecycle: crate::mxc_common::models::LifecycleConfig {
+                    destroy_on_exit,
+                    preserve_policy: false,
+                },
+                ..Default::default()
+            };
+            assert!(
+                runner.validate_runner(&accepted).is_ok(),
+                "containerId={container_id:?} destroyOnExit={destroy_on_exit} must be accepted"
+            );
+        }
 
-        for (lifecycle, needle) in [
+        for (container_id, lifecycle, needle) in [
             (
+                "",
                 crate::mxc_common::models::LifecycleConfig {
                     destroy_on_exit: false,
                     preserve_policy: false,
@@ -2890,6 +3245,15 @@ mod tests {
                 "destroyOnExit=false",
             ),
             (
+                "Not A Name",
+                crate::mxc_common::models::LifecycleConfig {
+                    destroy_on_exit: false,
+                    preserve_policy: false,
+                },
+                "containerId",
+            ),
+            (
+                "",
                 crate::mxc_common::models::LifecycleConfig {
                     destroy_on_exit: true,
                     preserve_policy: true,
@@ -2899,6 +3263,7 @@ mod tests {
         ] {
             let request = ExecutionRequest {
                 containment: crate::mxc_common::models::ContainmentBackend::Wslc,
+                container_id: container_id.to_string(),
                 lifecycle,
                 ..Default::default()
             };

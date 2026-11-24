@@ -1072,10 +1072,38 @@ pub struct WslcConfig {
   pub gpu: bool,
   pub storage_path: Option<String>,
   pub port_mappings: Vec<(u16, u16)>,
+  pub name: Option<String>,
 }
 
 impl Default for WslcConfig {
   fn default() -> Self;
+}
+```
+
+`name` runs in a persistent named container: reused when it exists (it must have been created with the same image, store, network, GPU, ports and mounts), otherwise created and kept. Use 1–63 characters from `[a-z0-9_.-]`, starting with a letter or digit. It maps to `containerId` with `lifecycle.destroyOnExit: false`.
+
+
+## `mxc_sdk::v1::wslc::NamedContainer`
+
+Windows with the `wslc` feature only. A named WSLc container, as returned by `list_named_containers`.
+
+```rust
+pub struct NamedContainer {
+  pub name: String,
+  pub image: String,
+  pub storage_path: String,
+  pub network: String,              // "none" or "bridged"
+  pub gpu: bool,
+  pub port_mappings: Vec<(u16, u16)>,
+  pub mounts: Vec<NamedContainerMount>,
+  pub created_at: SystemTime,
+  pub last_used_at: SystemTime,
+}
+
+pub struct NamedContainerMount {
+  pub windows_path: String,
+  pub container_path: String,
+  pub read_only: bool,
 }
 ```
 

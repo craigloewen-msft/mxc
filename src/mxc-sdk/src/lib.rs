@@ -257,6 +257,15 @@ pub mod v1 {
         };
     }
 
+    /// Persistent named WSLc containers (see
+    /// [`WslcConfig::name`](crate::v1::configs::WslcConfig::name)).
+    #[cfg(all(target_os = "windows", feature = "wslc"))]
+    pub mod wslc {
+        pub use crate::wslc_common::named_container::{
+            list_named_containers, remove_named_container, NamedContainer, NamedContainerMount,
+        };
+    }
+
     /// V1 policy authoring types.
     pub mod policy {
         /// Host filesystem-policy discovery helpers and their options.

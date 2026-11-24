@@ -1,8 +1,8 @@
 {
   "$schema": "../../schemas/stable/mxc-config.schema.1.0.0.json",
-  "_comment": "Rejection fixture: the one-shot WSLc surface refuses lifecycle.destroyOnExit=false. The container is scoped to a session this process owns, and terminating that session reaps the container regardless of the AutoRemove flag, so `false` cannot be honored. Expects a rejection before any container is created -- the payload must never run.",
+  "_comment": "Rejection fixture: lifecycle.destroyOnExit=false keeps a named container, so containerId must be a valid container name ([a-z0-9][a-z0-9_.-]{0,62}). This one has uppercase letters. Expects a rejection before any container is created -- the payload must never run.",
   "version": "1.0.0",
-  "containerId": "wslc-destroy-on-exit-false-rejected",
+  "containerId": "WSLC-Destroy-On-Exit-False-Rejected",
   "containment": "wslc",
   "process": {
     "commandLine": "echo 'FAIL: this payload must never run'"

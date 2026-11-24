@@ -392,6 +392,24 @@ pub fn temporary_files_policy(environment: Option<&[(String, String)]>) -> Files
 ```
 
 
+## `mxc_sdk::v1::wslc::list_named_containers`
+
+Windows with the `wslc` feature only. Lists the named WSLc containers MXC keeps (see `WslcConfig::name`), sorted by name. Reads MXC's records only; it does not start WSL.
+
+```rust
+pub fn list_named_containers() -> Result<Vec<NamedContainer>, Error>;
+```
+
+
+## `mxc_sdk::v1::wslc::remove_named_container`
+
+Windows with the `wslc` feature only. Deletes the named WSLc container `name`, its record and, when it used its default store, that store. Fails with `NotProvisioned` when no such container is recorded.
+
+```rust
+pub fn remove_named_container(name: &str) -> Result<(), Error>;
+```
+
+
 ## `mxc_sdk::v1::policy::filesystem::user_profile_policy`
 
 Read-only policy for standard user-profile application data locations.

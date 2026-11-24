@@ -767,9 +767,9 @@ Write-Host "`n--- Lifecycle Tests ---" -ForegroundColor Cyan
 # exactly what it asks for.
 $null = $results.Add((Run-WslcTest "wslc_destroy_on_exit_true.json" `
     -OutputContains "PASS: container ran (destroyOnExit=true)"))
-# `false` asks for a container that outlives the run, which one-shot cannot
-# deliver. It is refused before any container is created, so the payload must
-# never run.
+# `false` keeps a named container, so `containerId` must be a valid container
+# name. This fixture's is not, so it is refused before any container is
+# created and the payload must never run.
 $null = $results.Add((Run-WslcTest "wslc_destroy_on_exit_false_rejected.json" `
     -ExpectedExit 1 `
     -OutputContains "destroyOnExit=false"))

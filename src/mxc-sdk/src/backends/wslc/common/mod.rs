@@ -20,6 +20,7 @@ pub mod daemon_record;
 pub mod egress_gateway;
 pub mod error;
 pub mod image;
+pub(crate) mod named_container;
 pub mod policy;
 pub mod policy_mapping;
 pub mod process_env;

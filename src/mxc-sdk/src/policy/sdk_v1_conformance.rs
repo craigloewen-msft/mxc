@@ -349,6 +349,7 @@ impl ContainmentInput {
                 gpu,
                 storage_path,
                 port_mappings,
+                name: None,
             }),
             Self::IsolationSession => Containment::IsolationSession,
         }

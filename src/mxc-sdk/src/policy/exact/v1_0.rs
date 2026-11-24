@@ -294,7 +294,10 @@ pub(super) fn build(input: &PreparedInput<'_>) -> Result<contract::OneShotReques
             Containment::IsolationSession => contract::OneShotContainment::IsolationSession,
         }),
         lifecycle: contract::OptionalField::present(contract::Lifecycle {
-            destroy_on_exit: contract::OptionalField::present(true),
+            // A named WSLc container outlives the run; that is its point.
+            destroy_on_exit: contract::OptionalField::present(
+                super::wslc_container_name(containment).is_none(),
+            ),
             preserve_policy: contract::OptionalField::present(
                 !policy
                     .filesystem

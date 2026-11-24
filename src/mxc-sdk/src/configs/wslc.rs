@@ -39,6 +39,24 @@ pub struct WslcConfig {
     /// Host → container TCP port forwards, as `(windows_port, container_port)`.
     /// Only TCP is supported (the WSLC runtime returns `E_NOTIMPL` for UDP).
     pub port_mappings: Vec<(u16, u16)>,
+    /// Run in a persistent, named container instead of a throwaway one.
+    ///
+    /// If a container with this name exists it is started (if stopped) and the
+    /// command runs inside it, so files and installed packages from earlier runs
+    /// are still there. Otherwise it is created and kept. Either way it is
+    /// stopped, not deleted, when the command ends. List and remove named
+    /// containers with `mxc_sdk::v1::wslc`.
+    ///
+    /// The name is 1-63 characters from `[a-z0-9_.-]`, starting with a letter or
+    /// digit, and is unique per Windows user. A container keeps the image,
+    /// mounts, network mode, port mappings, GPU setting and store it was created
+    /// with; a request that differs in any of them fails and names the
+    /// difference. With no `storage_path`, each named container gets its own
+    /// store under `%LOCALAPPDATA%\Microsoft\MXC\wslc\named-containers`.
+    ///
+    /// A named container runs one command at a time, and cannot use proxied
+    /// (rule-based) egress.
+    pub name: Option<String>,
 }
 
 impl Default for WslcConfig {
@@ -51,6 +69,55 @@ impl Default for WslcConfig {
             gpu: false,
             storage_path: None,
             port_mappings: Vec::new(),
+            name: None,
+        }
+    }
+}
+
+const MAX_CONTAINER_NAME_LEN: usize = 63;
+
+/// Check a [`WslcConfig::name`]: 1-63 of `[a-z0-9_.-]`, starting with a letter
+/// or digit. The name doubles as the WSLc session name and a file name.
+pub(crate) fn validate_container_name(name: &str) -> Result<(), String> {
+    let valid = name.len() <= MAX_CONTAINER_NAME_LEN
+        && name
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && name.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.' | b'-')
+        });
+    if valid {
+        Ok(())
+    } else {
+        Err(format!(
+            "invalid WSLc container name {name:?}: use 1-{MAX_CONTAINER_NAME_LEN} characters \
+             from [a-z0-9_.-], starting with a letter or digit"
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_container_name;
+
+    #[test]
+    fn container_names_follow_the_documented_rules() {
+        for ok in ["a", "dev", "my-box_1.2", "0abc", &"a".repeat(63)] {
+            assert!(validate_container_name(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "",
+            "Dev",
+            "-dev",
+            ".dev",
+            "a b",
+            "a/b",
+            r"a\b",
+            "é",
+            &"a".repeat(64),
+        ] {
+            assert!(validate_container_name(bad).is_err(), "{bad}");
         }
     }
 }

@@ -338,6 +338,12 @@ Notes and limits:
 - **Discovery.** `platform_support()` lists `"wslc"` in `available_methods` only
   when this host can actually run it (`wslcsdk.dll` loads and the WSLC runtime
   reports no missing components).
+- **Named containers.** Set `WslcConfig::name` to reuse-or-create a container
+  that persists between runs (see
+  [named containers](#lifecycle-and-named-containers)).
+  `mxc_sdk::v1::wslc::list_named_containers()` returns their records
+  (`NamedContainer`: name, image, store, network, gpu, ports, mounts,
+  created/last-used times) and `remove_named_container(name)` deletes one.
 
 ### Sending input (stdin)
 
@@ -399,7 +405,9 @@ A create-and-run request names its WSL session after the top-level
 name of the form `mxc-wslc-<uuid>`, fresh on every run.
 
 Supply your own only when you need a name you can recognise — two runs sharing
-one `containerId` are not isolated from each other by the id alone.
+one `containerId` are not isolated from each other by the id alone. With
+`lifecycle.destroyOnExit: false` it also names a container that persists
+between runs; see [named containers](#lifecycle-and-named-containers).
 
 ### Port mappings
 
@@ -799,17 +807,54 @@ an explicitly supplied lockdown `ui` is indistinguishable *by value* from an
 absent one — a value-based check would let the single most restrictive request
 you can write through unenforced. Omit the section entirely.
 
-### `lifecycle`: only `destroyOnExit: true` is supported
+### `lifecycle` and named containers
 
 `lifecycle.destroyOnExit: true` (the default) is honored: it selects the SDK's
 `WSLC_CONTAINER_FLAG_AUTO_REMOVE`, and teardown stops and deletes the container.
 
-`lifecycle.destroyOnExit: false` is **rejected**. It asks for the container to
-outlive the run, which create-and-run execution cannot deliver on this backend: the container is
-scoped to a session this process owns, terminating that session at the end of
-the run reaps the container regardless of the AutoRemove flag, and the WSLC SDK
-has no cross-process re-attach. Use manual lifecycle operations if you need a
-container to persist — its daemon holds the session open across phase processes.
+`lifecycle.destroyOnExit: false` makes the run use a **named container** that
+outlives it. `containerId` is the name and is required: 1–63 characters from
+`[a-z0-9_.-]`, starting with a letter or digit.
+
+```json
+{
+  "version": "0.4.0-alpha",
+  "containerId": "dev-box",
+  "lifecycle": { "destroyOnExit": false },
+  "process": { "commandLine": "apk add jq && jq --version", "cwd": "C:\\src\\app" },
+  "filesystem": { "readwritePaths": ["C:\\src\\app"] },
+  "network": {
+    "egress": { "default": "allow" },
+    "ingress": { "default": "allow", "hostLoopback": "allow" }
+  },
+  "containment": { "type": "wslc", "wslc": { "image": "alpine:latest" } }
+}
+```
+
+- **Reuse or create.** If a container with that name exists, the run reuses it:
+  its filesystem (packages installed, files written outside mounts) is as the
+  last run left it. Otherwise the image is resolved and the container is created
+  and kept. Either way the command runs as a process in the container, which is
+  stopped (not deleted) when the run ends.
+- **Same settings every time.** A named container is created with the run's
+  image, storage path, network mode, GPU, port mappings and mounts (path and
+  access); WSLC can't change them afterwards. A later run with different settings
+  is rejected with the list of differences. CPU and memory may differ. The
+  command, `cwd` and environment are per run.
+- **Networking.** Only isolated (`egress.default: deny`) or bridged (egress and
+  ingress `allow` plus `hostLoopback: allow`) runs can be named; the per-run
+  egress proxy is rejected. An isolated container can't pull its image, so give
+  it `imageTarPath` the first time.
+- **Own store.** Unless `storagePath` is set, each named container gets its own
+  store at `%LOCALAPPDATA%\Microsoft\MXC\wslc\named-containers\stores\<name>`.
+- **One run at a time.** The session is named after the container, so a second
+  concurrent run of the same name fails at session creation.
+- **List and remove.** MXC records each named container in
+  `%LOCALAPPDATA%\Microsoft\MXC\wslc\named-containers\records\<name>.json`
+  (WSLC can't enumerate containers). `wxc-exec --list-wslc-containers` prints
+  them as JSON; `wxc-exec --remove-wslc-container <name>` deletes the container,
+  its record and its default store. A container found without a record is
+  refused rather than adopted.
 
 `lifecycle.preservePolicy: true` is **rejected** — WSLC has no
 policy-persistence primitive, so there is nothing for the flag to select.

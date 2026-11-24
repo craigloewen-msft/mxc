@@ -158,6 +158,24 @@ struct Cli {
     #[arg(long)]
     probe: bool,
 
+    /// List the persistent named WSLC containers (created by runs with
+    /// `"containerId": "<name>"` and `"lifecycle": {"destroyOnExit": false}`)
+    /// as JSON on stdout, and exit. Reads MXC's records; boots no VM.
+    #[arg(
+        long = "list-wslc-containers",
+        conflicts_with_all = ["operation", "setup_wslc", "remove_wslc_container", "probe"]
+    )]
+    list_wslc_containers: bool,
+
+    /// Delete the persistent named WSLC container NAME, its record and its
+    /// default image store, and exit. Fails while the container is running.
+    #[arg(
+        long = "remove-wslc-container",
+        value_name = "NAME",
+        conflicts_with_all = ["operation", "setup_wslc", "probe"]
+    )]
+    remove_wslc_container: Option<String>,
+
     /// Manage telemetry consent without spawning a sandbox.
     #[arg(
         long = "telemetry-consent",
@@ -255,6 +273,34 @@ impl From<CliOperation> for mxc_sdk::mxc_common::state_aware_request::Phase {
             CliOperation::DeprovisionSession => Self::DeprovisionSession,
         }
     }
+}
+
+/// `containers` as the JSON array `--list-wslc-containers` prints.
+#[cfg(all(target_os = "windows", feature = "wslc"))]
+fn named_containers_json(containers: &[mxc_sdk::v1::wslc::NamedContainer]) -> String {
+    let secs = |t: std::time::SystemTime| {
+        t.duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs())
+    };
+    let list: Vec<serde_json::Value> = containers
+        .iter()
+        .map(|c| {
+            serde_json::json!({
+                "name": c.name,
+                "image": c.image,
+                "storagePath": c.storage_path,
+                "network": c.network,
+                "gpu": c.gpu,
+                "portMappings": c.port_mappings.iter()
+                    .map(|(w, ctr)| serde_json::json!({"windowsPort": w, "containerPort": ctr}))
+                    .collect::<Vec<_>>(),
+                "mounts": c.mounts,
+                "createdAt": secs(c.created_at),
+                "lastUsedAt": secs(c.last_used_at),
+            })
+        })
+        .collect();
+    serde_json::to_string_pretty(&list).unwrap_or_else(|_| "[]".to_string())
 }
 
 fn parse_cli() -> Cli {
@@ -1087,6 +1133,33 @@ fn main() {
             let _ = runtime_names;
             emit_mxc_error_exit(&MxcError::unsupported_containment(
                 "--setup-hyperlight requires x86_64 (Hyperlight needs KVM or WHP)",
+            ));
+        }
+    }
+
+    // --list-wslc-containers / --remove-wslc-container: manage named WSLC
+    // containers and exit. No config is read.
+    if cli.list_wslc_containers || cli.remove_wslc_container.is_some() {
+        #[cfg(all(target_os = "windows", feature = "wslc"))]
+        {
+            if cli.list_wslc_containers {
+                let containers = mxc_sdk::v1::wslc::list_named_containers()
+                    .unwrap_or_else(|e| emit_mxc_error_exit(&MxcError::backend_error(e.message)));
+                println!("{}", named_containers_json(&containers));
+                process::exit(0);
+            }
+            if let Some(name) = &cli.remove_wslc_container {
+                if let Err(e) = mxc_sdk::v1::wslc::remove_named_container(name) {
+                    emit_mxc_error_exit(&MxcError::backend_error(e.message));
+                }
+                eprintln!("removed named WSLC container '{name}'");
+                process::exit(0);
+            }
+        }
+        #[cfg(not(all(target_os = "windows", feature = "wslc")))]
+        {
+            emit_mxc_error_exit(&MxcError::unsupported_containment(
+                "WSLC backend not compiled. Rebuild with --features wslc.",
             ));
         }
     }

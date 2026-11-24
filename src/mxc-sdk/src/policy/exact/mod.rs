@@ -64,6 +64,33 @@ fn container_id(container_name: Option<&str>) -> String {
         .unwrap_or_else(crate::mxc_common::id::mint_random_token)
 }
 
+/// The name of the persistent WSLc container `containment` asks for, if any.
+fn wslc_container_name(containment: &Containment) -> Option<&str> {
+    match containment {
+        Containment::Wslc(wslc) => wslc.name.as_deref(),
+        _ => None,
+    }
+}
+
+/// The request's container id: a named WSLc container is addressed by its
+/// name, which a separately supplied `container_name` must not contradict.
+fn resolve_container_id(
+    containment: &Containment,
+    container_name: Option<&str>,
+) -> Result<String, MxcError> {
+    let Some(name) = wslc_container_name(containment) else {
+        return Ok(container_id(container_name));
+    };
+    crate::configs::wslc::validate_container_name(name).map_err(error)?;
+    match container_name {
+        Some(other) if other != name => Err(error(format!(
+            "container name {other:?} conflicts with the WSLc container name {name:?}; \
+             set only WslcConfig::name"
+        ))),
+        _ => Ok(name.to_string()),
+    }
+}
+
 pub(super) fn build_request(
     policy: &ContainerPolicy,
     containment: &Containment,
@@ -77,7 +104,7 @@ pub(super) fn build_request(
         policy,
         containment,
         script,
-        container_id: container_id(container_name),
+        container_id: resolve_container_id(containment, container_name)?,
     };
     let contract = ExactOneShotContract::V1_0(Box::new(v1_0::build(&prepared)?));
     let mut logger = Logger::new(Mode::Buffer);
@@ -196,5 +223,50 @@ mod tests {
             request.inner.policy.allowed_proxy_peer.as_deref(),
             Some(" Contoso.Proxy_123 ")
         );
+    }
+
+    fn wslc_named(name: Option<&str>) -> Containment {
+        Containment::Wslc(crate::configs::WslcConfig {
+            name: name.map(str::to_string),
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn a_named_wslc_container_is_addressed_by_name_and_kept() {
+        let policy = ContainerPolicy::default();
+        let request = build_request(&policy, &wslc_named(Some("dev")), "true", None).unwrap();
+        assert_eq!(request.inner.container_id, "dev");
+        assert!(!request.inner.lifecycle.destroy_on_exit);
+
+        // Repeating the same name as container_name is not a conflict.
+        let request =
+            build_request(&policy, &wslc_named(Some("dev")), "true", Some("dev")).unwrap();
+        assert_eq!(request.inner.container_id, "dev");
+    }
+
+    #[test]
+    fn an_unnamed_wslc_container_is_still_destroyed() {
+        let policy = ContainerPolicy::default();
+        let request = build_request(&policy, &wslc_named(None), "true", None).unwrap();
+        assert!(request.inner.lifecycle.destroy_on_exit);
+        assert_ne!(request.inner.container_id, "");
+    }
+
+    #[test]
+    fn a_named_wslc_container_rejects_a_bad_or_conflicting_name() {
+        let policy = ContainerPolicy::default();
+        let error = build_request(&policy, &wslc_named(Some("Dev")), "true", None).unwrap_err();
+        assert_eq!(error.code, crate::ErrorCode::MalformedRequest);
+        assert!(
+            error.message.contains("invalid WSLc container name"),
+            "{}",
+            error.message
+        );
+
+        let error =
+            build_request(&policy, &wslc_named(Some("dev")), "true", Some("other")).unwrap_err();
+        assert_eq!(error.code, crate::ErrorCode::MalformedRequest);
+        assert!(error.message.contains("conflicts"), "{}", error.message);
     }
 }
