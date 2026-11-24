@@ -350,6 +350,7 @@ impl ContainmentInput {
                 storage_path,
                 port_mappings,
                 name: None,
+                nfs_mounts: Vec::new(),
             }),
             Self::IsolationSession => Containment::IsolationSession,
         }

@@ -344,6 +344,8 @@ Notes and limits:
   `mxc_sdk::v1::wslc::list_named_containers()` returns their records
   (`NamedContainer`: name, image, store, network, gpu, ports, mounts,
   created/last-used times) and `remove_named_container(name)` deletes one.
+- **NFS mounts.** `WslcConfig::nfs_mounts` mounts NFSv3 exports into the
+  container (see [NFS mounts](#nfs-mounts-rust-sdk)).
 
 ### Sending input (stdin)
 
@@ -732,6 +734,29 @@ Create-and-run execution and container lifecycle provisioning use the shared
 [filesystem probe deadlines](../../schema.md#filesystem-probe-timeouts) for
 object identity, delegation, and denied-path overlap checks. A stalled probe
 rejects the request before volumes are created.
+
+### NFS mounts (Rust SDK)
+
+`WslcConfig::nfs_mounts` mounts NFSv3 exports, such as a folder a WSL distro
+serves with `unfsd` on `127.0.0.1`, at Linux paths in the container. Each
+`NfsMount` takes `address`, `port` (the server's NFS and MOUNT port),
+`export`, `container_path` and `read_only`. The setting has no policy (JSON)
+field and isn't recorded for named containers: pass it on every run.
+
+The WSLC SDK can't run commands in a session's VM, so once the container
+starts MXC runs `wslc.exe --session <session> system session run` (from
+`PATH`, else `%ProgramFiles%\WSL`). As root in the VM, it waits up to 10
+seconds for each server, then mounts the export in the container's mount
+namespace with `nsenter` (`vers=3,nolock,soft`, TCP). A mount already in place
+from the same server is kept. A throwaway container's command waits for its
+mounts first. If a mount fails, the run fails and the container is stopped.
+
+- The image must provide `mkdir` and `mount`, which run in the container's
+  mount namespace.
+- The address must be reachable from the session VM. For a server on the
+  host's (or a distro's) `127.0.0.1`, that needs WSL's localhost forwarding.
+- Ownership and permissions come from the server; with `unfsd` that's the
+  distro user's UIDs.
 
 ### Working directory (`process.cwd`)
 

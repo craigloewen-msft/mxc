@@ -57,6 +57,38 @@ pub struct WslcConfig {
     /// A named container runs one command at a time, and cannot use proxied
     /// (rule-based) egress.
     pub name: Option<String>,
+    /// NFSv3 exports to mount in the container for this run, e.g. folders a
+    /// WSL distro serves on its loopback with a userspace NFS server.
+    ///
+    /// Each export is mounted in the container's mount namespace after the
+    /// container starts and before the command runs, through the `wslc.exe` CLI
+    /// attached to this request's session (it must be installed). The image
+    /// needs `mkdir` and `mount`. The server must be reachable from the WSLc
+    /// session VM: a WSL distro's `127.0.0.1` is, through WSL localhost
+    /// forwarding.
+    ///
+    /// The mounts belong to the run, not the container: a named container
+    /// doesn't record them, so a later run may mount different exports (or none,
+    /// leaving empty mount points). A `working_directory` can't be inside one in a
+    /// throwaway container, whose command starts with the container; `cd` there
+    /// in the command instead.
+    pub nfs_mounts: Vec<NfsMount>,
+}
+
+/// An NFSv3 export for [`WslcConfig::nfs_mounts`], mounted with the options
+/// `vers=3,proto=tcp,nolock,soft` and the server's port for both NFS and MOUNT.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct NfsMount {
+    /// The server's IP address, as seen from the WSLc session VM (e.g. `127.0.0.1`).
+    pub address: String,
+    /// The server's port, used for both the NFS and MOUNT protocols.
+    pub port: u16,
+    /// The exported path on the server (e.g. `/home/me/proj`).
+    pub export: String,
+    /// The absolute path to mount it at in the container.
+    pub container_path: String,
+    /// Mount it read-only.
+    pub read_only: bool,
 }
 
 impl Default for WslcConfig {
@@ -70,6 +102,7 @@ impl Default for WslcConfig {
             storage_path: None,
             port_mappings: Vec::new(),
             name: None,
+            nfs_mounts: Vec::new(),
         }
     }
 }
