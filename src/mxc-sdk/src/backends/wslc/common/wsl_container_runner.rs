@@ -36,6 +36,7 @@ use crate::wslc_common::container_steps::{self, sdk_error, SESSION_BOOT_TIMEOUT_
 use crate::wslc_common::egress_gateway;
 use crate::wslc_common::error::{sdk_api_failure, WslcError, WslcStepError};
 use crate::wslc_common::image;
+use crate::wslc_common::nfs_mounts;
 use crate::wslc_common::policy;
 use crate::wslc_common::policy_mapping;
 use crate::wslc_common::process_env;
@@ -1138,12 +1139,19 @@ impl WSLContainerRunner {
         // pointers into process_settings (it does not copy), and reads them at
         // container-create time. Dropping them earlier causes a use-after-free
         // (0xC0000005).
+        // The command starts with the container, so it waits for its NFS mounts,
+        // made once the container has started.
+        let script_code = if !self.config.nfs_mounts.is_empty() {
+            nfs_mounts::wait_for_mounts(&self.config.nfs_mounts) + &request.script_code
+        } else {
+            request.script_code.clone()
+        };
         let _command = container_steps::set_command_line_and_env(
             sdk,
             &mut process_settings,
             process_env::EnvScope::of(request),
             &effective_env,
-            &request.script_code,
+            &script_code,
         )?;
 
         // `validate_runner` has already rejected an unmappable cwd; the `Err`
@@ -1358,6 +1366,29 @@ impl WSLContainerRunner {
         }
         let _ = writeln!(logger, "[WSLC] Container started");
 
+        // NFS mounts go in once the container has started, before its command
+        // runs (the command waits for them).
+        if !self.config.nfs_mounts.is_empty() {
+            let _ = writeln!(
+                logger,
+                "[WSLC] Mounting NFS exports: {}",
+                nfs_mounts::describe(&self.config.nfs_mounts)
+            );
+            let mounted = Self::container_id(sdk, &container_guard).and_then(|id| {
+                nfs_mounts::mount(&session_name, &id.to_string_lossy(), &self.config.nfs_mounts)
+                    .map_err(|msg| WslcError::Runtime(msg).into_response())
+            });
+            if let Err(e) = mounted {
+                Self::quiesce_started_container(
+                    sdk,
+                    &container_guard,
+                    &io_ctx,
+                    request.lifecycle.destroy_on_exit,
+                    logger,
+                );
+                return Err(e);
+            }
+        }
         // From here the container is live and the SDK is delivering callbacks
         // into `io_ctx`. A bare `return Err(..)` would drop the locals in
         // reverse declaration order — freeing the callback context (`io_ctx` /

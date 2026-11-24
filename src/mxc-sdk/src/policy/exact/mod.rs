@@ -86,7 +86,39 @@ pub(super) fn build_request(
             MxcError::malformed_request(format!("failed to build request: {error}"))
         })?;
     inner.requested_sandbox_kind = Some(containment.telemetry_kind());
+    // NFS mounts are an SDK-only setting with no policy contract field.
+    if let Containment::Wslc(wslc) = containment {
+        if !wslc.nfs_mounts.is_empty() {
+            for mount in &wslc.nfs_mounts {
+                validate_nfs_mount(mount)?;
+            }
+            inner.wslc.get_or_insert_with(Default::default).nfs_mounts = wslc.nfs_mounts.clone();
+        }
+    }
     Ok(PreparedContainerRequest { inner })
+}
+
+/// Rejects an [`NfsMount`](crate::configs::wslc::NfsMount) that can't be mounted as given.
+fn validate_nfs_mount(mount: &crate::configs::wslc::NfsMount) -> Result<(), MxcError> {
+    let path_ok = |p: &str| p.starts_with('/') && !p.chars().any(|c| c.is_control());
+    if mount.address.is_empty()
+        || !mount.address.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '-'))
+    {
+        return Err(error(format!("NFS mount address {:?} is not an IP address or host name", mount.address)));
+    }
+    if mount.port == 0 {
+        return Err(error("NFS mount port must be non-zero"));
+    }
+    if !path_ok(&mount.export) {
+        return Err(error(format!("NFS export {:?} must be an absolute path", mount.export)));
+    }
+    if !path_ok(&mount.container_path) || mount.container_path.trim_end_matches('/').is_empty() {
+        return Err(error(format!(
+            "NFS mount container path {:?} must be an absolute path other than /",
+            mount.container_path
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

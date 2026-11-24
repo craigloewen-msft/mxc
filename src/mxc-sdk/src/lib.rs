@@ -251,7 +251,7 @@ pub mod v1 {
     /// Backend-specific V1 configuration sections.
     pub mod configs {
         pub use crate::configs::{
-            CaptureDenials, CaptureDenialsMode, LxcConfig, ProcessContainerConfig,
+            CaptureDenials, CaptureDenialsMode, LxcConfig, NfsMount, ProcessContainerConfig,
             ProcessContainerFilesystem, ProcessContainerNetwork, ProcessContainerSystemSettings,
             ProcessContainerUi, ProcessContainerUiIsolation, SeatbeltConfig, WslcConfig,
         };

@@ -349,6 +349,7 @@ impl ContainmentInput {
                 gpu,
                 storage_path,
                 port_mappings,
+                nfs_mounts: Vec::new(),
             }),
             Self::IsolationSession => Containment::IsolationSession,
         }

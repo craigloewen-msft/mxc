@@ -825,6 +825,10 @@ pub struct WslcConfig {
     pub storage_path: Option<String>,
     /// Host↔container port mappings.
     pub port_mappings: Vec<PortMapping>,
+    /// NFS exports to mount for this run. Set only through the Rust SDK's
+    /// [`crate::configs::wslc::WslcConfig::nfs_mounts`]; not part of any policy contract.
+    #[serde(skip)]
+    pub nfs_mounts: Vec<crate::configs::wslc::NfsMount>,
 }
 
 impl Default for WslcConfig {
@@ -838,6 +842,7 @@ impl Default for WslcConfig {
             gpu: false,
             storage_path: None,
             port_mappings: Vec::new(),
+            nfs_mounts: Vec::new(),
         }
     }
 }
